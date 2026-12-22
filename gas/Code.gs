@@ -6,8 +6,10 @@
  *   ・検索（並び替え / 時間フィルター / ページ送り）
  *   ・動画詳細 / 関連動画 / タグ / 複数パート(P)
  *   ・弾幕（XML解析）/ コメント（人気順・新着順）
- *   ・画像プロキシ（data URI）
+ *   ・画像プロキシ（Base64 WebP 遅延バッチ読込）
  *   ・HLS v7 fMP4 プレイリスト生成（sidx解析）＋ Range セグメント配信（UrlFetchApp）
+ *   ・音声ストリーム切替 / 音声のみ再生
+ *   ・ffmpeg不要の動画（MP4）・互換MP4・音声（M4A）プロキシ経由ダウンロード
  *
  * 【任意】Render / Vercel にデプロイしたバックエンドURLを指定した場合のみ、そちらへ転送します。
  */
@@ -1065,6 +1067,14 @@ function extractDashFormats_(idInfo, page, knownCid) {
       return (b.height || 0) - (a.height || 0);
     });
 
+  var audioQualities = rawAudio
+    .map(function (r) {
+      return r.clean;
+    })
+    .sort(function (a, b) {
+      return (b.abr || b.tbr || 0) - (a.abr || a.tbr || 0);
+    });
+
   return {
     bvid: idInfo.value,
     cid: cid,
@@ -1076,8 +1086,10 @@ function extractDashFormats_(idInfo, page, knownCid) {
     isNativeHls: false,
     formats: cleanFormats,
     videoQualities: videoQualities,
+    audioQualities: audioQualities,
     bestAudio: bestAudio,
     _bestAudioRaw: bestAudioRaw,
+    _rawAudio: rawAudio,
     _rawVideo: rawVideo,
     ytdlpCommand:
       'yt-dlp -f "bestvideo[vcodec^=avc1]+bestaudio/best" --hls-prefer-ffmpeg "' +
@@ -1096,6 +1108,7 @@ function apiYtDlpFormats(id, p) {
   var data = extractDashFormats_(idInfo, page, 0);
   if (!data) return { error: 'フォーマット情報の取得に失敗しました。', status: 502 };
   delete data._rawVideo;
+  delete data._rawAudio;
   delete data._bestAudioRaw;
   return data;
 }
@@ -1109,9 +1122,97 @@ function apiHlsStart(body) {
       ? body.formatId
       : '';
 
+  var reqAudioId =
+    body && typeof body.audioFormatId === 'string' && FORMAT_ID_RE.test(body.audioFormatId)
+      ? body.audioFormatId
+      : '';
+  var audioOnly = Boolean(body && body.audioOnly);
+
   var data = extractDashFormats_(idInfo, page, body && body.cid);
-  if (!data || data._rawVideo.length === 0) {
+  if (!data || (data._rawVideo.length === 0 && (!audioOnly || data._rawAudio.length === 0))) {
     return { error: '再生可能な公開ストリームが見つかりませんでした。', status: 502 };
+  }
+
+  // Pick requested audio stream or best audio
+  var audioRec = data._bestAudioRaw;
+  if (reqAudioId && data._rawAudio && data._rawAudio.length > 0) {
+    for (var ai = 0; ai < data._rawAudio.length; ai++) {
+      if (data._rawAudio[ai].clean.formatId === reqAudioId) {
+        audioRec = data._rawAudio[ai];
+        break;
+      }
+    }
+  }
+
+  // Audio-only pure HLS v7 fast path in GAS standalone
+  if (audioOnly && audioRec) {
+    var onlyAudioIndex = fetchFmp4Index_(audioRec.url, audioRec.segmentBase);
+    if (onlyAudioIndex) {
+      var aJobId =
+        idInfo.value +
+        '_p' +
+        page +
+        '_a' +
+        audioRec.clean.formatId +
+        '_' +
+        Math.random().toString(36).slice(2, 10);
+      var onlyAudioM3u8 = buildFmp4MediaPlaylist_('/api/hls/' + aJobId + '/audio.m4a', onlyAudioIndex);
+      var abw = Math.round(((audioRec.clean.abr || audioRec.clean.tbr) || 128) * 1000);
+      var acodec =
+        audioRec.clean.acodec && audioRec.clean.acodec !== 'none'
+          ? audioRec.clean.acodec
+          : 'mp4a.40.2';
+      var onlyMasterM3u8 =
+        [
+          '#EXTM3U',
+          '#EXT-X-VERSION:7',
+          '#EXT-X-STREAM-INF:BANDWIDTH=' + abw + ',CODECS="' + acodec + '"',
+          '/api/hls/' + aJobId + '/audio.m3u8',
+        ].join('\n') + '\n';
+      CacheService.getScriptCache().put(
+        'hls_' + aJobId,
+        JSON.stringify({
+          videoUrl: '',
+          videoTotal: 0,
+          audioUrl: audioRec.url,
+          audioTotal: onlyAudioIndex.totalSize,
+        }),
+        21600,
+      );
+      return {
+        jobId: aJobId,
+        bvid: idInfo.value,
+        page: page,
+        engine: 'pure-hls',
+        extractor: 'fast-dash',
+        ffmpegAvailable: false,
+        status: 'ready',
+        playlistUrl: '/api/hls/' + aJobId + '/playlist.m3u8',
+        audioPlaylistUrl: '/api/hls/' + aJobId + '/audio.m3u8',
+        downloadUrl: '/api/hls/download/' + aJobId,
+        segmentsReady: onlyAudioIndex.segments.length,
+        totalSegments: onlyAudioIndex.segments.length,
+        duration: data.duration,
+        selectedVideo: null,
+        selectedAudio: audioRec.clean,
+        videoQualities: data.videoQualities,
+        audioQualities: data.audioQualities,
+        audioOnly: true,
+        allFormats: data.formats,
+        ytdlpCommand: data.ytdlpCommand,
+        _gasBundle: {
+          masterM3u8: onlyMasterM3u8,
+          videoM3u8: '',
+          audioM3u8: onlyAudioM3u8,
+          videoInitBase64: '',
+          videoInitEnd: 0,
+          videoTotal: 0,
+          audioInitBase64: onlyAudioIndex.initBase64,
+          audioInitEnd: onlyAudioIndex.initEnd,
+          audioTotal: onlyAudioIndex.totalSize,
+        },
+      };
+    }
   }
 
   // Pick requested format or best H.264 stream
@@ -1135,7 +1236,6 @@ function apiHlsStart(body) {
     selectedRec = avc[0] || data._rawVideo[0];
   }
 
-  var audioRec = data._bestAudioRaw;
   var videoIndex = fetchFmp4Index_(selectedRec.url, selectedRec.segmentBase);
   var audioIndex = audioRec ? fetchFmp4Index_(audioRec.url, audioRec.segmentBase) : null;
 
@@ -1188,6 +1288,8 @@ function apiHlsStart(body) {
       selectedVideo: selectedRec.clean,
       selectedAudio: audioM3u8 ? audioRec.clean : null,
       videoQualities: data.videoQualities,
+      audioQualities: data.audioQualities,
+      audioOnly: false,
       allFormats: data.formats,
       ytdlpCommand: data.ytdlpCommand,
       // Pre-bundled for 0ms client-side XHR shim serving!
@@ -1216,7 +1318,7 @@ function apiHlsStart(body) {
         q +
         '&cid=' +
         data.cid +
-        '&qn=64&fnval=1&platform=html5&high_quality=1',
+        '&qn=80&fnval=1&platform=html5&high_quality=1',
       'https://www.bilibili.com/',
       true,
     );
@@ -1245,6 +1347,8 @@ function apiHlsStart(body) {
         selectedVideo: selectedRec.clean,
         selectedAudio: null,
         videoQualities: data.videoQualities,
+        audioQualities: [],
+        audioOnly: false,
         allFormats: data.formats,
         ytdlpCommand: data.ytdlpCommand,
         _gasMp4Fallback: { totalSize: mp4Size },
@@ -1315,4 +1419,71 @@ function apiHlsRange(jobId, track, start, end) {
     contentType: t === 'audio' ? 'audio/mp4' : 'video/mp4',
     base64: Utilities.base64Encode(bytes),
   };
+}
+
+function apiProgressiveDownloadInfo(id, p, knownCid) {
+  var idInfo = parseVideoId_(id);
+  if (!idInfo) {
+    return { ok: false, error: '無効な動画IDです。', status: 400 };
+  }
+  var page = Math.min(500, Math.max(1, parseInt(p, 10) || 1));
+  var q =
+    idInfo.type === 'bvid'
+      ? 'bvid=' + encodeURIComponent(idInfo.value)
+      : 'aid=' + encodeURIComponent(idInfo.value.slice(2));
+  var cid = knownCid && Number(knownCid) > 0 ? Math.floor(Number(knownCid)) : 0;
+  var cache = CacheService.getScriptCache();
+  if (!cid) {
+    var cachedCid = cache.get('cid_' + idInfo.value + '_p' + page);
+    if (cachedCid) cid = Number(cachedCid) || 0;
+  }
+  if (!cid) {
+    try {
+      var vj = fetchBiliJson_(
+        'https://api.bilibili.com/x/web-interface/wbi/view?' + q,
+        'https://www.bilibili.com/',
+        true,
+      );
+      var pages = vj && vj.data && Array.isArray(vj.data.pages) ? vj.data.pages : [];
+      var ep =
+        pages.filter(function (x) {
+          return Number(x.page) === page;
+        })[0] || pages[0];
+      cid = Number((ep && ep.cid) || (vj && vj.data && vj.data.cid) || 0);
+      if (cid > 0) {
+        try {
+          cache.put('cid_' + idInfo.value + '_p' + page, String(cid), 1800);
+        } catch (e) {}
+      }
+    } catch (e) {}
+  }
+  if (!cid) {
+    return { ok: false, error: '互換MP4の情報を取得できませんでした。', status: 502 };
+  }
+  try {
+    var mp4Json = fetchBiliJson_(
+      'https://api.bilibili.com/x/player/playurl?' +
+        q +
+        '&cid=' +
+        cid +
+        '&qn=80&fnval=1&platform=html5&high_quality=1',
+      'https://www.bilibili.com/',
+      true,
+    );
+    var durl0 = mp4Json && mp4Json.data && mp4Json.data.durl && mp4Json.data.durl[0];
+    var mp4Url = durl0 && durl0.url;
+    var mp4Size = durl0 && Number(durl0.size) > 0 ? Number(durl0.size) : 0;
+    if (!mp4Url || !isAllowedHost_(mp4Url, ALLOWED_MEDIA_HOST_SUFFIXES)) {
+      return { ok: false, error: '互換MP4ストリームを取得できませんでした。', status: 404 };
+    }
+    var dlJobId = 'dl_' + idInfo.value + '_p' + page + '_' + Math.random().toString(36).slice(2, 8);
+    cache.put(
+      'hls_' + dlJobId,
+      JSON.stringify({ videoUrl: mp4Url, videoTotal: mp4Size, audioUrl: '', audioTotal: 0 }),
+      3600,
+    );
+    return { ok: true, jobId: dlJobId, totalSize: mp4Size };
+  } catch (e) {
+    return { ok: false, error: '互換MP4ストリームの取得に失敗しました。', status: 502 };
+  }
 }

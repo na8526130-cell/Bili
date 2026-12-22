@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Hls from 'hls.js';
 import {
+  Headphones,
   Loader2,
   Maximize,
   Minimize,
@@ -540,6 +541,23 @@ export function HlsPlayer({
           onConsumeInstant={() => setInstantQueue([])}
         />
 
+        {/* Audio-Only Mode Minimal Backdrop */}
+        {job?.audioOnly && !isPreparing && !hlsError && (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-gradient-to-b from-[#18191C] via-[#1F2126] to-[#121316] text-white">
+            <div className="flex h-20 w-20 items-center justify-center rounded-full bg-[#00AEEC]/15 ring-1 ring-[#00AEEC]/40">
+              <Headphones className="h-9 w-9 text-[#00AEEC]" />
+            </div>
+            <p className="mt-4 text-[14px] font-semibold text-white/95">音声のみ再生中</p>
+            {job.selectedAudio && (
+              <p className="mt-1 font-mono text-[12px] text-white/65 tabular-nums">
+                {job.selectedAudio.abr || job.selectedAudio.tbr
+                  ? `AAC ${Math.round(job.selectedAudio.abr || job.selectedAudio.tbr || 0)} kbps`
+                  : 'AAC'}
+              </p>
+            )}
+          </div>
+        )}
+
         {/* Loading / Buffering Overlay */}
         {(isPreparing || buffering) && !hlsError && (
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center bg-black/45 text-white backdrop-blur-[1px]">
@@ -685,12 +703,16 @@ export function HlsPlayer({
                     onClick={() => setOpenMenu((m) => (m === 'quality' ? null : 'quality'))}
                     className="h-7 rounded-md px-2 text-[12px] font-semibold hover:bg-white/15 whitespace-nowrap"
                   >
-                    {job.selectedVideo?.height ? `${job.selectedVideo.height}P` : '自動'}
+                    {job.audioOnly
+                      ? '映像オフ'
+                      : job.selectedVideo?.height
+                        ? `${job.selectedVideo.height}P`
+                        : '自動'}
                   </button>
                   {openMenu === 'quality' && (
                     <div className="absolute bottom-10 right-0 z-30 min-w-[124px] overflow-hidden rounded-lg border border-white/15 bg-[#18191C]/95 p-1 backdrop-blur-md">
                       {job.videoQualities.map((q) => {
-                        const active = job.selectedVideo?.formatId === q.formatId;
+                        const active = !job.audioOnly && job.selectedVideo?.formatId === q.formatId;
                         return (
                           <button
                             key={q.formatId}

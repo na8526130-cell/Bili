@@ -7,6 +7,9 @@ import {
   ChevronUp,
   CircleDollarSign,
   Copy,
+  Download,
+  Film,
+  Headphones,
   ListVideo,
   Loader2,
   MessageSquareText,
@@ -15,6 +18,7 @@ import {
   ThumbsUp,
   UserCheck,
   UserPlus,
+  X,
 } from 'lucide-react';
 import type {
   DanmakuItem,
@@ -37,6 +41,13 @@ import {
 } from '../utils';
 import { HlsPlayer } from './HlsPlayer';
 import { VideoThumbnail } from './VideoCard';
+import {
+  downloadAudioM4a,
+  downloadMuxedMp4,
+  sanitizeDownloadFilename,
+  triggerBlobDownload,
+  type DownloadProgress,
+} from '../fmp4Mux';
 
 interface WatchViewProps {
   bvid: string;
@@ -114,6 +125,19 @@ export function WatchView({
   const relatedSentinelRef = useRef<HTMLDivElement>(null);
   const relatedFetchingRef = useRef(false);
 
+  // Download menu & progress state (zero ffmpeg required)
+  const [dlMenuOpen, setDlMenuOpen] = useState(false);
+  const [dlActiveKind, setDlActiveKind] = useState<'video' | 'compat' | 'audio' | null>(null);
+  const [dlProgress, setDlProgress] = useState<DownloadProgress | null>(null);
+  const [dlError, setDlError] = useState<string | null>(null);
+  const [dlDoneMsg, setDlDoneMsg] = useState<string | null>(null);
+  const dlAbortRef = useRef<AbortController | null>(null);
+  const dlMenuRef = useRef<HTMLDivElement>(null);
+
+  // Audio stream switcher menu below video player
+  const [audioMenuOpen, setAudioMenuOpen] = useState(false);
+  const audioMenuRef = useRef<HTMLDivElement>(null);
+
   // Reset page & related pagination when bvid changes
   useEffect(() => {
     setPage(initialPage);
@@ -122,7 +146,36 @@ export function WatchView({
     setRelatedHasMore(true);
     setRelatedLoading(false);
     relatedFetchingRef.current = false;
+    dlAbortRef.current?.abort();
+    dlAbortRef.current = null;
+    setDlActiveKind(null);
+    setDlProgress(null);
+    setDlError(null);
+    setDlDoneMsg(null);
+    setDlMenuOpen(false);
+    setAudioMenuOpen(false);
   }, [bvid, initialPage]);
+
+  useEffect(() => {
+    if (!dlMenuOpen && !audioMenuOpen) return;
+    const onOutside = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (dlMenuOpen && dlMenuRef.current && !dlMenuRef.current.contains(target)) {
+        setDlMenuOpen(false);
+      }
+      if (audioMenuOpen && audioMenuRef.current && !audioMenuRef.current.contains(target)) {
+        setAudioMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onOutside);
+    return () => document.removeEventListener('mousedown', onOutside);
+  }, [dlMenuOpen, audioMenuOpen]);
+
+  useEffect(() => {
+    return () => {
+      dlAbortRef.current?.abort();
+    };
+  }, []);
 
   // 1. Fetch video detail
   useEffect(() => {
@@ -203,6 +256,7 @@ export function WatchView({
     targetFormatId?: string,
     engine: HlsEngine = 'pure-hls',
     extractor?: 'fast-dash' | 'ytdlp',
+    opts?: { audioFormatId?: string; audioOnly?: boolean },
   ) => {
     setHlsLoading(true);
     setHlsError(null);
@@ -216,6 +270,8 @@ export function WatchView({
         p: page,
         cid: activeEpCid && activeEpCid > 0 ? activeEpCid : undefined,
         formatId: targetFormatId,
+        audioFormatId: opts?.audioFormatId,
+        audioOnly: Boolean(opts?.audioOnly),
         engine: engine === 'ffmpeg' ? 'ffmpeg' : 'pure-hls',
         extractor,
       }),
@@ -374,6 +430,244 @@ export function WatchView({
     }
   };
 
+  const cancelDownload = () => {
+    dlAbortRef.current?.abort();
+    dlAbortRef.current = null;
+    setDlActiveKind(null);
+    setDlProgress(null);
+    setDlError(null);
+  };
+
+  const handleDownload = async (kind: 'video' | 'compat' | 'audio') => {
+    if (!video || dlActiveKind) return;
+    const ctrl = new AbortController();
+    dlAbortRef.current = ctrl;
+    setDlActiveKind(kind);
+    setDlError(null);
+    setDlDoneMsg(null);
+    setDlProgress({ phase: 'preparing', loadedBytes: 0, totalBytes: 0, percent: 0 });
+
+    const activeEpCid =
+      video.pages.find((p) => p.page === page)?.cid || (page === initialPage ? initialCid : undefined);
+    const pageTag = page > 1 ? `p${page}` : '';
+
+    try {
+      if (kind === 'compat') {
+        const qs = new URLSearchParams({ p: String(page) });
+        if (activeEpCid && activeEpCid > 0) qs.set('cid', String(activeEpCid));
+        const res = await fetch(`/api/download/progressive/${encodeURIComponent(bvid)}?${qs.toString()}`, {
+          signal: ctrl.signal,
+        });
+        if (!res.ok) {
+          let errMsg = '互換MP4のダウンロードに失敗しました。';
+          try {
+            const j = await res.json();
+            if (j?.error) errMsg = j.error;
+          } catch {
+            // ignore
+          }
+          throw new Error(errMsg);
+        }
+        const total = parseInt(res.headers.get('content-length') || '0', 10) || 0;
+        let blob: Blob;
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader();
+          const chunks: BlobPart[] = [];
+          let loaded = 0;
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              chunks.push(value as BlobPart);
+              loaded += value.byteLength;
+              const pct = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+              setDlProgress({ phase: 'downloading', loadedBytes: loaded, totalBytes: total, percent: pct });
+            }
+          }
+          blob = new Blob(chunks, { type: 'video/mp4' });
+        } else {
+          blob = await res.blob();
+        }
+        const filename = sanitizeDownloadFilename(video.title, video.bvid, 'mp4', pageTag || 'std');
+        triggerBlobDownload(blob, filename);
+        setDlProgress({ phase: 'done', loadedBytes: blob.size, totalBytes: blob.size, percent: 100 });
+        setDlDoneMsg('保存を開始しました');
+      } else if (kind === 'audio') {
+        const requestFreshAudioJob = async (): Promise<{ url: string; label: string }> => {
+          const res = await fetch('/api/hls/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: ctrl.signal,
+            body: JSON.stringify({
+              id: bvid,
+              p: page,
+              cid: activeEpCid && activeEpCid > 0 ? activeEpCid : undefined,
+              audioFormatId: hlsJob?.selectedAudio?.formatId,
+              audioOnly: true,
+              engine: 'pure-hls',
+            }),
+          });
+          const j = (await res.json()) as HlsJobResponse;
+          if (!res.ok || !j?.audioPlaylistUrl) {
+            throw new Error(j?.error || '音声ストリームを取得できませんでした。');
+          }
+          const lbl = j.selectedAudio
+            ? `${Math.round(j.selectedAudio.abr || j.selectedAudio.tbr || 0)}k`
+            : '';
+          return { url: j.audioPlaylistUrl, label: lbl };
+        };
+
+        let usedCached = Boolean(hlsJob?.audioPlaylistUrl);
+        let audioPlaylistUrl = hlsJob?.audioPlaylistUrl || '';
+        let audioFormatLabel = hlsJob?.selectedAudio
+          ? `${Math.round(hlsJob.selectedAudio.abr || hlsJob.selectedAudio.tbr || 0)}k`
+          : '';
+
+        if (!audioPlaylistUrl) {
+          const fresh = await requestFreshAudioJob();
+          audioPlaylistUrl = fresh.url;
+          audioFormatLabel = fresh.label;
+          usedCached = false;
+        }
+
+        const buildAudioName = (lbl: string) => {
+          const suffix = [pageTag, lbl && lbl !== '0k' ? lbl : ''].filter(Boolean).join('_');
+          return sanitizeDownloadFilename(video.title, video.bvid, 'm4a', suffix || 'audio');
+        };
+
+        try {
+          await downloadAudioM4a({
+            audioPlaylistUrl,
+            filename: buildAudioName(audioFormatLabel),
+            signal: ctrl.signal,
+            onProgress: (p) => setDlProgress(p),
+          });
+        } catch (dlErr: any) {
+          if (usedCached && dlErr?.status === 404 && !ctrl.signal.aborted) {
+            const fresh = await requestFreshAudioJob();
+            await downloadAudioM4a({
+              audioPlaylistUrl: fresh.url,
+              filename: buildAudioName(fresh.label),
+              signal: ctrl.signal,
+              onProgress: (p) => setDlProgress(p),
+            });
+          } else {
+            throw dlErr;
+          }
+        }
+        setDlDoneMsg('音声を保存しました');
+      } else {
+        // Full video + audio muxed MP4 without ffmpeg
+        const requestFreshVideoJob = async (): Promise<HlsJobResponse> => {
+          const res = await fetch('/api/hls/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: ctrl.signal,
+            body: JSON.stringify({
+              id: bvid,
+              p: page,
+              cid: activeEpCid && activeEpCid > 0 ? activeEpCid : undefined,
+              formatId: hlsJob?.selectedVideo?.formatId,
+              audioFormatId: hlsJob?.selectedAudio?.formatId,
+              audioOnly: false,
+              engine: 'pure-hls',
+            }),
+          });
+          const j = (await res.json()) as HlsJobResponse;
+          if (!res.ok) {
+            throw new Error(j?.error || '動画ストリームを取得できませんでした。');
+          }
+          return j;
+        };
+
+        const runVideoDownloadFromJob = async (
+          vUrl: string,
+          aUrl: string | undefined,
+          hLabel: string,
+        ) => {
+          const suffix = [pageTag, hLabel].filter(Boolean).join('_');
+          const filename = sanitizeDownloadFilename(video.title, video.bvid, 'mp4', suffix || undefined);
+          await downloadMuxedMp4({
+            videoPlaylistUrl: vUrl,
+            audioPlaylistUrl: aUrl,
+            filename,
+            signal: ctrl.signal,
+            onProgress: (p) => setDlProgress(p),
+          });
+        };
+
+        const hasCachedVideo = Boolean(
+          hlsJob?.engine === 'pure-hls' && !hlsJob.audioOnly && hlsJob.videoPlaylistUrl,
+        );
+        let usedCached = hasCachedVideo;
+        let videoPlaylistUrl = hasCachedVideo ? hlsJob!.videoPlaylistUrl : undefined;
+        let audioPlaylistUrl = hasCachedVideo ? hlsJob!.audioPlaylistUrl : undefined;
+        let heightLabel = hlsJob?.selectedVideo?.height ? `${hlsJob.selectedVideo.height}p` : '';
+
+        if (!videoPlaylistUrl) {
+          usedCached = false;
+          const j = await requestFreshVideoJob();
+          if (j.engine === 'mp4-fallback' && j.mediaUrl) {
+            const mp4Res = await fetch(j.mediaUrl, { signal: ctrl.signal });
+            if (!mp4Res.ok) throw new Error('動画ファイルの取得に失敗しました。');
+            const blob = await mp4Res.blob();
+            const filename = sanitizeDownloadFilename(video.title, video.bvid, 'mp4', pageTag || undefined);
+            triggerBlobDownload(blob, filename);
+            setDlDoneMsg('動画を保存しました');
+            return;
+          }
+          if (!j.videoPlaylistUrl) {
+            throw new Error('動画ストリームを取得できませんでした。');
+          }
+          videoPlaylistUrl = j.videoPlaylistUrl;
+          audioPlaylistUrl = j.audioPlaylistUrl;
+          heightLabel = j.selectedVideo?.height ? `${j.selectedVideo.height}p` : '';
+        }
+
+        try {
+          await runVideoDownloadFromJob(videoPlaylistUrl, audioPlaylistUrl, heightLabel);
+        } catch (dlErr: any) {
+          if (usedCached && dlErr?.status === 404 && !ctrl.signal.aborted) {
+            const j = await requestFreshVideoJob();
+            if (j.engine === 'mp4-fallback' && j.mediaUrl) {
+              const mp4Res = await fetch(j.mediaUrl, { signal: ctrl.signal });
+              if (!mp4Res.ok) throw new Error('動画ファイルの取得に失敗しました。');
+              const blob = await mp4Res.blob();
+              const filename = sanitizeDownloadFilename(video.title, video.bvid, 'mp4', pageTag || undefined);
+              triggerBlobDownload(blob, filename);
+              setDlDoneMsg('動画を保存しました');
+              return;
+            }
+            if (!j.videoPlaylistUrl) {
+              throw new Error('動画ストリームを取得できませんでした。');
+            }
+            await runVideoDownloadFromJob(
+              j.videoPlaylistUrl,
+              j.audioPlaylistUrl,
+              j.selectedVideo?.height ? `${j.selectedVideo.height}p` : '',
+            );
+          } else {
+            throw dlErr;
+          }
+        }
+        setDlDoneMsg('動画を保存しました');
+      }
+      window.setTimeout(() => setDlDoneMsg(null), 2600);
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        setDlError(null);
+      } else {
+        setDlError(err?.message || 'ダウンロードに失敗しました。');
+      }
+    } finally {
+      if (dlAbortRef.current === ctrl) {
+        dlAbortRef.current = null;
+      }
+      setDlActiveKind(null);
+      setDlProgress(null);
+    }
+  };
+
   if (videoLoading) {
     return (
       <div className="mx-auto max-w-[1440px] px-4 py-6 sm:px-6 animate-pulse">
@@ -465,7 +759,12 @@ export function WatchView({
             theaterMode={theaterMode}
             onUpdateDmSettings={onUpdateDmSettings}
             onSendDanmaku={handleSendDanmaku}
-            onSelectQuality={(formatId) => startHlsExtraction(formatId)}
+            onSelectQuality={(formatId) =>
+              startHlsExtraction(formatId, 'pure-hls', undefined, {
+                audioFormatId: hlsJob?.selectedAudio?.formatId,
+                audioOnly: false,
+              })
+            }
             onToggleTheater={() => setTheaterMode((t) => !t)}
             onRetryHls={() => startHlsExtraction()}
             onProgress={(sec) => onRecordHistory(video, page, sec)}
@@ -522,6 +821,214 @@ export function WatchView({
                 )}
                 {copiedKey === 'share' ? 'コピー済' : '共有'}
               </button>
+
+              {/* Download Menu (Video MP4 / Compatible MP4 / Audio M4A — no ffmpeg needed) */}
+              <div ref={dlMenuRef} className="relative">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDlMenuOpen((o) => !o);
+                    if (!dlMenuOpen) setDlError(null);
+                  }}
+                  className={`inline-flex items-center gap-1.5 text-[14px] font-medium transition-colors ${
+                    dlActiveKind
+                      ? 'text-[#00AEEC]'
+                      : 'text-[#61666D] hover:text-[#00AEEC]'
+                  }`}
+                >
+                  {dlActiveKind ? (
+                    <Loader2 className="h-5 w-5 animate-spin text-[#00AEEC]" />
+                  ) : (
+                    <Download className="h-5 w-5" />
+                  )}
+                  <span className="tabular-nums">
+                    {dlActiveKind
+                      ? dlProgress && dlProgress.percent > 0
+                        ? `保存中 ${dlProgress.percent}%`
+                        : '準備中…'
+                      : 'ダウンロード'}
+                  </span>
+                </button>
+
+                {dlMenuOpen && (
+                  <div className="absolute left-0 top-9 z-40 w-64 max-w-[calc(100vw-2rem)] rounded-xl border border-[#E3E5E7] bg-white p-2 shadow-xl">
+                    {dlActiveKind ? (
+                      <div className="p-2">
+                        <div className="flex items-center justify-between text-[12px] font-semibold text-[#18191C]">
+                          <span>
+                            {dlActiveKind === 'audio'
+                              ? '音声を取得中…'
+                              : dlActiveKind === 'compat'
+                                ? '互換MP4を取得中…'
+                                : dlProgress?.phase === 'muxing'
+                                  ? 'MP4を作成中…'
+                                  : '動画・音声を取得中…'}
+                          </span>
+                          <span className="font-mono text-[#00AEEC] tabular-nums">
+                            {dlProgress?.percent ?? 0}%
+                          </span>
+                        </div>
+                        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[#F1F2F3]">
+                          <div
+                            className="h-full rounded-full bg-[#00AEEC] transition-all duration-200"
+                            style={{ width: `${Math.max(4, dlProgress?.percent ?? 0)}%` }}
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          onClick={cancelDownload}
+                          className="mt-3 inline-flex w-full items-center justify-center gap-1 rounded-lg border border-[#E3E5E7] py-1.5 text-[12px] font-medium text-[#61666D] hover:bg-[#F6F7F8] hover:text-[#18191C]"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                          キャンセル
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="space-y-1">
+                        <button
+                          type="button"
+                          onClick={() => handleDownload('video')}
+                          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F6F7F8]"
+                        >
+                          <Film className="h-4 w-4 shrink-0 text-[#00AEEC]" />
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-semibold text-[#18191C]">
+                              動画（MP4）
+                            </div>
+                            <div className="truncate text-[11px] text-[#9499A0] tabular-nums">
+                              {hlsJob?.selectedVideo?.height
+                                ? `${hlsJob.selectedVideo.height}P`
+                                : '選択画質'}
+                              {hlsJob?.selectedAudio
+                                ? ` · AAC ${Math.round(hlsJob.selectedAudio.abr || hlsJob.selectedAudio.tbr || 0)}kbps`
+                                : ''}
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDownload('compat')}
+                          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F6F7F8]"
+                        >
+                          <Download className="h-4 w-4 shrink-0 text-[#61666D]" />
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-semibold text-[#18191C]">
+                              互換MP4（標準）
+                            </div>
+                            <div className="text-[11px] text-[#9499A0]">
+                              音声付き・幅広い端末で再生可能
+                            </div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleDownload('audio')}
+                          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors hover:bg-[#F6F7F8]"
+                        >
+                          <Headphones className="h-4 w-4 shrink-0 text-[#FB7299]" />
+                          <div className="min-w-0">
+                            <div className="text-[13px] font-semibold text-[#18191C]">
+                              音声のみ（M4A）
+                            </div>
+                            <div className="truncate text-[11px] text-[#9499A0] tabular-nums">
+                              {hlsJob?.selectedAudio
+                                ? `AAC ${Math.round(hlsJob.selectedAudio.abr || hlsJob.selectedAudio.tbr || 0)}kbps`
+                                : 'AAC 音声トラック'}
+                            </div>
+                          </div>
+                        </button>
+                      </div>
+                    )}
+
+                    {dlError && (
+                      <p className="mt-2 rounded-lg bg-[#FB7299]/10 px-2.5 py-1.5 text-[11px] leading-snug text-[#D64572]">
+                        {dlError}
+                      </p>
+                    )}
+                    {dlDoneMsg && !dlError && (
+                      <p className="mt-2 rounded-lg bg-[#00AEEC]/10 px-2.5 py-1.5 text-[11px] font-medium text-[#00AEEC]">
+                        {dlDoneMsg}
+                      </p>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Audio Stream Switcher (placed below video player) */}
+              {hlsJob && hlsJob.audioQualities && hlsJob.audioQualities.length > 0 && (
+                <div ref={audioMenuRef} className="relative">
+                  <button
+                    type="button"
+                    aria-label="音声ストリーム切替"
+                    onClick={() => setAudioMenuOpen((o) => !o)}
+                    className={`inline-flex items-center gap-1.5 text-[14px] font-medium transition-colors whitespace-nowrap ${
+                      hlsJob.audioOnly
+                        ? 'text-[#00AEEC]'
+                        : 'text-[#61666D] hover:text-[#00AEEC]'
+                    }`}
+                  >
+                    <Headphones className="h-5 w-5" />
+                    <span className="tabular-nums">
+                      {hlsJob.audioOnly
+                        ? '音声のみ'
+                        : hlsJob.selectedAudio
+                          ? `音声 ${Math.round(hlsJob.selectedAudio.abr || hlsJob.selectedAudio.tbr || 0)}k`
+                          : '音声'}
+                    </span>
+                  </button>
+
+                  {audioMenuOpen && (
+                    <div className="absolute left-0 top-9 z-40 w-48 rounded-xl border border-[#E3E5E7] bg-white p-1.5 shadow-xl">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAudioMenuOpen(false);
+                          startHlsExtraction(hlsJob.selectedVideo?.formatId, 'pure-hls', undefined, {
+                            audioFormatId: hlsJob.selectedAudio?.formatId,
+                            audioOnly: !hlsJob.audioOnly,
+                          });
+                        }}
+                        className={`mb-1 flex w-full items-center justify-between gap-2 rounded-lg border-b border-[#E3E5E7] px-2.5 py-2 text-[13px] transition-colors hover:bg-[#F6F7F8] ${
+                          hlsJob.audioOnly ? 'font-semibold text-[#00AEEC]' : 'text-[#18191C]'
+                        }`}
+                      >
+                        <span>音声のみ再生</span>
+                        <span className="text-[11px] text-[#9499A0]">
+                          {hlsJob.audioOnly ? 'ON' : 'OFF'}
+                        </span>
+                      </button>
+
+                      {hlsJob.audioQualities.map((a) => {
+                        const active = hlsJob.selectedAudio?.formatId === a.formatId;
+                        const kbps = Math.round(a.abr || a.tbr || 0);
+                        return (
+                          <button
+                            key={a.formatId}
+                            type="button"
+                            onClick={() => {
+                              setAudioMenuOpen(false);
+                              if (!active) {
+                                startHlsExtraction(hlsJob.selectedVideo?.formatId, 'pure-hls', undefined, {
+                                  audioFormatId: a.formatId,
+                                  audioOnly: Boolean(hlsJob.audioOnly),
+                                });
+                              }
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-[13px] tabular-nums transition-colors hover:bg-[#F6F7F8] ${
+                              active ? 'font-semibold text-[#00AEEC]' : 'text-[#18191C]'
+                            }`}
+                          >
+                            <span>{kbps > 0 ? `${kbps} kbps` : a.formatId}</span>
+                            <span className="text-[11px] text-[#9499A0]">AAC</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 

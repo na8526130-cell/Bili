@@ -163,12 +163,21 @@ const gasShim = `<script>
   }
 
   // Proxy progressive MP4 fallback completely via GAS apiHlsRange (never direct CDN link)
-  function fetchProxiedMp4Blob(jobId, knownTotal) {
+  function fetchProxiedMp4Blob(jobId, knownTotal, signal) {
     var parts = [];
     var loaded = 0;
     var total = knownTotal > 0 ? knownTotal : 0;
 
+    function checkAbort() {
+      if (signal && signal.aborted) {
+        return Promise.reject(new DOMException("Cancelled", "AbortError"));
+      }
+      return null;
+    }
+
     function next() {
+      var ab = checkAbort();
+      if (ab) return ab;
       if (total > 0 && loaded >= total) {
         return Promise.resolve(new Blob(parts, { type: "video/mp4" }));
       }
@@ -177,6 +186,8 @@ const gasShim = `<script>
       }
       var end = total > 0 ? Math.min(total - 1, loaded + CHUNK_SIZE - 1) : loaded + CHUNK_SIZE - 1;
       return callGas("apiHlsRange", jobId, "progressive", loaded, end).then(function (r) {
+        var ab2 = checkAbort();
+        if (ab2) return ab2;
         if (!r || !r.ok) throw new Error((r && r.error) || "MP4 proxy error");
         var u8 = b64ToUint8(r.base64);
         if (u8.length === 0) {
@@ -543,6 +554,30 @@ const gasShim = `<script>
           return Promise.resolve(jsonRes({ jobId: sid, status: "ready" }));
         }
         return Promise.resolve(jsonRes({ status: "error", error: "Stream expired" }, 404));
+      }
+      if (p.indexOf("/api/download/progressive/") === 0) {
+        var dlVid = decodeURIComponent(p.slice("/api/download/progressive/".length));
+        var dlSignal = init && init.signal ? init.signal : null;
+        return callGas("apiProgressiveDownloadInfo", dlVid, q.get("p"), q.get("cid")).then(function (info) {
+          if (dlSignal && dlSignal.aborted) {
+            return Promise.reject(new DOMException("Cancelled", "AbortError"));
+          }
+          if (!info || !info.ok || !info.jobId) {
+            return jsonRes({ error: (info && info.error) || "互換MP4の取得に失敗しました。" }, (info && info.status) || 502);
+          }
+          return fetchProxiedMp4Blob(info.jobId, Number(info.totalSize) || 0, dlSignal).then(function (blob) {
+            return new Response(blob, {
+              status: 200,
+              headers: {
+                "Content-Type": "video/mp4",
+                "Content-Length": String(blob.size)
+              }
+            });
+          }).catch(function (err) {
+            if (err && err.name === "AbortError") throw err;
+            return jsonRes({ error: (err && err.message) || "プロキシ経由のMP4ダウンロードに失敗しました。" }, 502);
+          });
+        });
       }
     }
     return origFetch(input, init);

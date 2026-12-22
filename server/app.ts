@@ -512,6 +512,8 @@ interface CachedYtDlpExtraction {
   rawFormats: RawYtDlpFormat[];
   cleanFormats: CleanYtDlpFormat[];
   videoQualities: CleanYtDlpFormat[];
+  audioQualities: CleanYtDlpFormat[];
+  audioRawList: RawYtDlpFormat[];
   bestAudio: CleanYtDlpFormat | null;
   bestAudioRaw: RawYtDlpFormat | null;
   isNativeHls: boolean;
@@ -639,6 +641,8 @@ async function runYtDlpExtract(
           rawFormats,
           cleanFormats,
           videoQualities,
+          audioQualities: audioEntries.map((x) => x.clean),
+          audioRawList: audioEntries.map((x) => x.raw),
           bestAudio: bestAudioObj ? bestAudioObj.clean : null,
           bestAudioRaw: bestAudioObj ? bestAudioObj.raw : null,
           isNativeHls,
@@ -817,6 +821,8 @@ async function runFastDashExtract(
       rawFormats,
       cleanFormats,
       videoQualities,
+      audioQualities: audioEntries.map((x) => x.clean),
+      audioRawList: audioEntries.map((x) => x.raw),
       bestAudio: bestAudioObj ? bestAudioObj.clean : null,
       bestAudioRaw: bestAudioObj ? bestAudioObj.raw : null,
       isNativeHls: false,
@@ -1041,6 +1047,8 @@ interface HlsJob {
   selectedVideo: CleanYtDlpFormat | null;
   selectedAudio: CleanYtDlpFormat | null;
   videoQualities: CleanYtDlpFormat[];
+  audioQualities: CleanYtDlpFormat[];
+  audioOnly?: boolean;
   allFormats: CleanYtDlpFormat[];
   duration: number;
   ytdlpCommand: string;
@@ -1068,7 +1076,9 @@ const JOB_TTL_MS = 20 * 60 * 1000;
 
 function countReadySegments(job: HlsJob): number {
   if (job.engine === 'pure-hls') {
-    return job.videoIndex?.segments.length || 0;
+    return job.audioOnly
+      ? job.audioIndex?.segments.length || 0
+      : job.videoIndex?.segments.length || 0;
   }
   if (job.engine === 'mp4-fallback') {
     return 1;
@@ -1173,7 +1183,8 @@ function serializeJob(job: HlsJob) {
     ffmpegAvailable: FFMPEG_AVAILABLE,
     status: job.status,
     playlistUrl: `/api/hls/${job.jobId}/playlist.m3u8`,
-    videoPlaylistUrl: job.engine === 'pure-hls' ? `/api/hls/${job.jobId}/video.m3u8` : undefined,
+    videoPlaylistUrl:
+      job.engine === 'pure-hls' && job.videoM3u8 ? `/api/hls/${job.jobId}/video.m3u8` : undefined,
     audioPlaylistUrl:
       job.engine === 'pure-hls' && job.audioM3u8 ? `/api/hls/${job.jobId}/audio.m3u8` : undefined,
     mediaUrl:
@@ -1185,40 +1196,104 @@ function serializeJob(job: HlsJob) {
     selectedVideo: job.selectedVideo,
     selectedAudio: job.selectedAudio,
     videoQualities: job.videoQualities,
+    audioQualities: job.audioQualities,
+    audioOnly: Boolean(job.audioOnly),
     allFormats: job.allFormats,
     ytdlpCommand: job.ytdlpCommand,
     error: job.error,
   };
 }
 
-async function fetchProgressiveMp4Url(bvid: string, page: number): Promise<string | null> {
+function buildAttachmentHeader(filename: string): string {
+  const cleaned = String(filename || 'video.mp4')
+    .replace(/[\r\n\u0000-\u001f\u007f]/g, '')
+    .replace(/[\\/:*?"<>|]/g, '_')
+    .trim()
+    .slice(0, 96) || 'video.mp4';
+  const asciiFallback = cleaned.replace(/[^\x20-\x7e]/g, '_').replace(/"/g, "'");
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(cleaned)}`;
+}
+
+async function fetchProgressiveMp4Url(
+  bvid: string,
+  page: number,
+  knownCid?: number,
+): Promise<{ url: string; size: number } | null> {
   try {
     const queryParam = BVID_RE.test(bvid)
       ? `bvid=${encodeURIComponent(bvid)}`
       : `aid=${encodeURIComponent(bvid.slice(2))}`;
-    const viewJson = await fetchBiliJson(
-      `https://api.bilibili.com/x/web-interface/wbi/view?${queryParam}`,
-      'https://www.bilibili.com/',
-      true,
-    );
-    const pages: any[] = Array.isArray(viewJson?.data?.pages) ? viewJson.data.pages : [];
-    const targetPage = pages.find((p) => Number(p.page) === page) || pages[0];
-    const cid = targetPage?.cid || viewJson?.data?.cid;
+    let cid = knownCid && Number.isFinite(knownCid) && knownCid > 0 ? Math.floor(knownCid) : 0;
+    if (!cid) {
+      const cachedCid = bvidCidCache.get(`${bvid}_p${page}`);
+      if (cachedCid && Date.now() < cachedCid.expiresAt) cid = cachedCid.cid;
+    }
+    if (!cid) {
+      const viewJson = await fetchBiliJson(
+        `https://api.bilibili.com/x/web-interface/wbi/view?${queryParam}`,
+        'https://www.bilibili.com/',
+        true,
+      );
+      const pages: any[] = Array.isArray(viewJson?.data?.pages) ? viewJson.data.pages : [];
+      const targetPage = pages.find((p) => Number(p.page) === page) || pages[0];
+      cid = Number(targetPage?.cid || viewJson?.data?.cid || 0);
+      if (cid > 0) {
+        bvidCidCache.set(`${bvid}_p${page}`, {
+          cid,
+          duration: Number(targetPage?.duration || viewJson?.data?.duration || 0),
+          expiresAt: Date.now() + 30 * 60 * 1000,
+        });
+      }
+    }
     if (!cid) return null;
 
     const playJson = await fetchBiliJson(
-      `https://api.bilibili.com/x/player/playurl?${queryParam}&cid=${cid}&qn=64&fnval=1&platform=html5&high_quality=1`,
+      `https://api.bilibili.com/x/player/playurl?${queryParam}&cid=${cid}&qn=80&fnval=1&platform=html5&high_quality=1`,
       'https://www.bilibili.com/',
       true,
     );
-    const url = playJson?.data?.durl?.[0]?.url;
-    if (typeof url === 'string') {
-      return validateMediaUrl(url);
+    const durl0 = playJson?.data?.durl?.[0];
+    if (typeof durl0?.url === 'string') {
+      const safe = validateMediaUrl(durl0.url);
+      if (safe) {
+        return { url: safe, size: Number(durl0.size) > 0 ? Number(durl0.size) : 0 };
+      }
     }
   } catch {
     // ignore fallback errors
   }
   return null;
+}
+
+function pipeWebStreamToRes(
+  body: ReadableStream<Uint8Array> | any,
+  res: Response,
+  req: Request,
+  controller: AbortController,
+) {
+  const stream = Readable.fromWeb(body);
+  const cleanup = () => {
+    try {
+      controller.abort();
+    } catch {
+      // ignore
+    }
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+  };
+  req.on('aborted', cleanup);
+  res.on('close', () => {
+    if (!res.writableEnded) cleanup();
+  });
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      res.status(502).end();
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+  stream.pipe(res);
 }
 
 async function streamUpstreamMedia(
@@ -1260,7 +1335,9 @@ async function streamUpstreamMedia(
   }
 
   const controller = new AbortController();
-  req.on('close', () => controller.abort());
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
 
   try {
     const upstream = await fetch(safeUrl, {
@@ -1288,7 +1365,7 @@ async function streamUpstreamMedia(
       res.end();
       return;
     }
-    Readable.fromWeb(upstream.body as any).pipe(res);
+    pipeWebStreamToRes(upstream.body, res, req, controller);
   } catch (err: any) {
     if (!res.headersSent) {
       if (err?.name === 'AbortError') {
@@ -1812,8 +1889,13 @@ app.post('/api/hls/start', async (req: Request, res: Response) => {
     typeof req.body?.quality === 'number' && Number.isFinite(req.body.quality)
       ? req.body.quality
       : undefined;
+  const requestedAudioFormatId =
+    typeof req.body?.audioFormatId === 'string' && FORMAT_ID_RE.test(req.body.audioFormatId)
+      ? req.body.audioFormatId
+      : undefined;
+  const audioOnly = Boolean(req.body?.audioOnly);
   const requestedEngine: HlsEngine =
-    req.body?.engine === 'ffmpeg' && FFMPEG_AVAILABLE ? 'ffmpeg' : 'pure-hls';
+    !audioOnly && req.body?.engine === 'ffmpeg' && FFMPEG_AVAILABLE ? 'ffmpeg' : 'pure-hls';
   const requestedCid =
     typeof req.body?.cid === 'number' && Number.isFinite(req.body.cid) && req.body.cid > 0
       ? Math.floor(req.body.cid)
@@ -1831,6 +1913,81 @@ app.post('/api/hls/start', async (req: Request, res: Response) => {
     }
     const usedExtractor: 'fast-dash' | 'yt-dlp' =
       extraction.extractor === 'fast-dash' ? 'fast-dash' : 'yt-dlp';
+
+    // Select requested audio stream (or best audio)
+    let selectedAudioRaw: RawYtDlpFormat | null = extraction.bestAudioRaw;
+    if (requestedAudioFormatId && extraction.audioRawList.length > 0) {
+      const matched = extraction.audioRawList.find(
+        (a) => String(a.format_id || '') === requestedAudioFormatId,
+      );
+      if (matched) selectedAudioRaw = matched;
+    }
+
+    // Audio-only pure HLS v7 fast path (downloads zero video bytes)
+    if (audioOnly && selectedAudioRaw?.url) {
+      const onlyAudioUrl = validateMediaUrl(selectedAudioRaw.url);
+      if (onlyAudioUrl) {
+        const audioClean = toCleanFormat(selectedAudioRaw);
+        const audioKey = `${idInfo.value}_p${page}_a${audioClean.formatId}_audioOnly`;
+        for (const existing of hlsJobs.values()) {
+          if (existing.key === audioKey && existing.status !== 'error') {
+            existing.lastAccessedAt = Date.now();
+            res.json(serializeJob(existing));
+            return;
+          }
+        }
+        pruneHlsJobs();
+        const audioHeaders = selectedAudioRaw.http_headers;
+        const audioIndex = await fetchFmp4Index(
+          onlyAudioUrl,
+          audioHeaders,
+          selectedAudioRaw.segment_base,
+        ).catch(() => null);
+        if (audioIndex) {
+          const jobId = `${idInfo.value}_p${page}_a${audioClean.formatId}_${crypto
+            .randomBytes(4)
+            .toString('hex')}`;
+          const audioM3u8 = buildFmp4MediaPlaylist('audio.m4a', audioIndex);
+          const bw = Math.round(((audioClean.abr || audioClean.tbr) || 128) * 1000);
+          const codec = audioClean.acodec && audioClean.acodec !== 'none' ? audioClean.acodec : 'mp4a.40.2';
+          const masterM3u8 = [
+            '#EXTM3U',
+            '#EXT-X-VERSION:7',
+            `#EXT-X-STREAM-INF:BANDWIDTH=${bw},CODECS="${codec}"`,
+            'audio.m3u8',
+          ].join('\n') + '\n';
+          const job: HlsJob = {
+            jobId,
+            key: audioKey,
+            bvid: idInfo.value,
+            page,
+            engine: 'pure-hls',
+            extractor: usedExtractor,
+            dir: '',
+            status: 'ready',
+            selectedVideo: null,
+            selectedAudio: audioClean,
+            videoQualities: extraction.videoQualities,
+            audioQualities: extraction.audioQualities,
+            audioOnly: true,
+            allFormats: extraction.cleanFormats,
+            duration: extraction.duration,
+            ytdlpCommand: extraction.ytdlpCommand,
+            process: null,
+            createdAt: Date.now(),
+            lastAccessedAt: Date.now(),
+            audioUrl: onlyAudioUrl,
+            audioHeaders,
+            audioIndex,
+            masterM3u8,
+            audioM3u8,
+          };
+          hlsJobs.set(jobId, job);
+          res.json(serializeJob(job));
+          return;
+        }
+      }
+    }
 
     const selectedVideoRaw = selectVideoFormat(extraction, requestedFormatId, requestedHeight);
     if (!selectedVideoRaw || !selectedVideoRaw.url) {
@@ -1853,15 +2010,17 @@ app.post('/api/hls/start', async (req: Request, res: Response) => {
 
     let audioUrl: string | null = null;
     let selectedAudioClean: CleanYtDlpFormat | null = null;
-    if (!isMuxed && extraction.bestAudioRaw?.url) {
-      audioUrl = validateMediaUrl(extraction.bestAudioRaw.url);
+    if (!isMuxed && selectedAudioRaw?.url) {
+      audioUrl = validateMediaUrl(selectedAudioRaw.url);
       if (audioUrl) {
-        selectedAudioClean = extraction.bestAudio;
+        selectedAudioClean = toCleanFormat(selectedAudioRaw);
       }
     }
 
     const selectedVideoClean = toCleanFormat(selectedVideoRaw);
-    const jobKey = `${idInfo.value}_p${page}_f${selectedVideoClean.formatId}_${requestedEngine}`;
+    const jobKey = `${idInfo.value}_p${page}_f${selectedVideoClean.formatId}_a${
+      selectedAudioClean?.formatId || 'none'
+    }_${requestedEngine}`;
 
     // Reuse existing job if still active or ready
     for (const existing of hlsJobs.values()) {
@@ -1877,12 +2036,12 @@ app.post('/api/hls/start', async (req: Request, res: Response) => {
     // ---------- Engine 1 (Default): Pure Node.js fMP4 sidx -> HLS v7 (No ffmpeg!) ----------
     if (requestedEngine === 'pure-hls') {
       const videoHeaders = selectedVideoRaw.http_headers;
-      const audioHeaders = extraction.bestAudioRaw?.http_headers || selectedVideoRaw.http_headers;
+      const audioHeaders = selectedAudioRaw?.http_headers || selectedVideoRaw.http_headers;
 
       const [videoIndex, audioIndex] = await Promise.all([
         fetchFmp4Index(videoUrl, videoHeaders, selectedVideoRaw.segment_base).catch(() => null),
         audioUrl
-          ? fetchFmp4Index(audioUrl, audioHeaders, extraction.bestAudioRaw?.segment_base).catch(
+          ? fetchFmp4Index(audioUrl, audioHeaders, selectedAudioRaw?.segment_base).catch(
               () => null,
             )
           : Promise.resolve(null),
@@ -1914,6 +2073,8 @@ app.post('/api/hls/start', async (req: Request, res: Response) => {
           selectedVideo: selectedVideoClean,
           selectedAudio: audioM3u8 ? selectedAudioClean : null,
           videoQualities: extraction.videoQualities,
+          audioQualities: extraction.audioQualities,
+          audioOnly: false,
           allFormats: extraction.cleanFormats,
           duration: extraction.duration,
           ytdlpCommand: extraction.ytdlpCommand,
@@ -1937,15 +2098,16 @@ app.post('/api/hls/start', async (req: Request, res: Response) => {
 
       // If ffmpeg is unavailable and video lacks sidx box, fall back to direct muxed MP4 Range proxy
       if (!FFMPEG_AVAILABLE) {
-        const progressiveUrl = isMuxed
-          ? videoUrl
-          : await fetchProgressiveMp4Url(idInfo.value, page);
-        if (!progressiveUrl) {
+        const progressiveInfo = isMuxed
+          ? { url: videoUrl, size: 0 }
+          : await fetchProgressiveMp4Url(idInfo.value, page, requestedCid);
+        if (!progressiveInfo) {
           res.status(502).json({
             error: 'この動画はffmpegなしの環境で直接ストリーミングできるMP4/fMP4形式を提供していません。',
           });
           return;
         }
+        const progressiveUrl = progressiveInfo.url;
         const jobId = `${idInfo.value}_p${page}_mp4_${crypto.randomBytes(4).toString('hex')}`;
         const job: HlsJob = {
           jobId,
@@ -1959,6 +2121,7 @@ app.post('/api/hls/start', async (req: Request, res: Response) => {
           selectedVideo: selectedVideoClean,
           selectedAudio: null,
           videoQualities: extraction.videoQualities,
+          audioQualities: [],
           allFormats: extraction.cleanFormats,
           duration: extraction.duration,
           ytdlpCommand: extraction.ytdlpCommand,
@@ -2048,6 +2211,7 @@ app.post('/api/hls/start', async (req: Request, res: Response) => {
       selectedVideo: selectedVideoClean,
       selectedAudio: selectedAudioClean,
       videoQualities: extraction.videoQualities,
+      audioQualities: extraction.audioQualities,
       allFormats: extraction.cleanFormats,
       duration: extraction.duration,
       ytdlpCommand: extraction.ytdlpCommand,
@@ -2187,6 +2351,136 @@ app.get('/api/hls/download/:jobId', (req: Request, res: Response) => {
   res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
   res.setHeader('Content-Disposition', `attachment; filename="${job.bvid}_p${job.page}.m3u8"`);
   res.send(rewritten);
+});
+
+// Direct proxied progressive MP4 download (muxed H.264 + AAC, no ffmpeg required)
+app.get('/api/download/progressive/:id', async (req: Request, res: Response) => {
+  const idInfo = parseVideoId(String(req.params.id || ''));
+  if (!idInfo) {
+    res.status(400).json({ error: '無効な動画IDです。' });
+    return;
+  }
+  const page = Math.min(500, Math.max(1, parseInt(String(req.query.p || '1'), 10) || 1));
+  const rawCid = parseInt(String(req.query.cid || '0'), 10);
+  const knownCid = Number.isFinite(rawCid) && rawCid > 0 ? rawCid : undefined;
+  const info = await fetchProgressiveMp4Url(idInfo.value, page, knownCid);
+  if (!info) {
+    res.status(404).json({ error: '互換MP4ストリームを取得できませんでした。' });
+    return;
+  }
+  const safeUrl = validateMediaUrl(info.url);
+  if (!safeUrl) {
+    res.status(403).send('Disallowed upstream media URL');
+    return;
+  }
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  try {
+    const upstream = await fetch(safeUrl, {
+      headers: buildFetchHeaders(undefined),
+      signal: controller.signal,
+    });
+    if (!upstream.ok) {
+      res.status(upstream.status).send('Upstream media error');
+      return;
+    }
+    const suffix = page > 1 ? `_p${page}` : '';
+    const dlName = `${idInfo.value}${suffix}.mp4`;
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Content-Disposition', buildAttachmentHeader(dlName));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    const cl = upstream.headers.get('content-length');
+    if (cl) res.setHeader('Content-Length', cl);
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+    pipeWebStreamToRes(upstream.body, res, req, controller);
+  } catch (err: any) {
+    if (!res.headersSent) {
+      if (err?.name === 'AbortError') res.end();
+      else res.status(502).send('Download proxy error');
+    }
+  }
+});
+
+// Direct proxied audio/video track download from an active HLS job (no ffmpeg required)
+app.get('/api/hls/download-media/:jobId', async (req: Request, res: Response) => {
+  const jobId = String(req.params.jobId || '');
+  const track = String(req.query.track || 'audio');
+  if (!JOB_ID_RE.test(jobId) || (track !== 'audio' && track !== 'video' && track !== 'progressive')) {
+    res.status(400).send('Invalid download request');
+    return;
+  }
+  const job = hlsJobs.get(jobId);
+  if (!job) {
+    res.status(404).send('Stream expired');
+    return;
+  }
+  job.lastAccessedAt = Date.now();
+  const targetUrl =
+    track === 'audio' ? job.audioUrl : track === 'progressive' ? job.progressiveUrl : job.videoUrl;
+  const rawHeaders =
+    track === 'audio'
+      ? job.audioHeaders
+      : track === 'progressive'
+        ? job.progressiveHeaders
+        : job.videoHeaders;
+  if (!targetUrl) {
+    res.status(404).send('Track not available');
+    return;
+  }
+  const safeUrl = validateMediaUrl(targetUrl);
+  if (!safeUrl) {
+    res.status(403).send('Disallowed upstream media URL');
+    return;
+  }
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) controller.abort();
+  });
+  const trackTotalSize =
+    track === 'audio'
+      ? job.audioIndex?.totalSize || 0
+      : track === 'video'
+        ? job.videoIndex?.totalSize || 0
+        : 0;
+  const boundedRange =
+    track !== 'progressive' && trackTotalSize > 0
+      ? `bytes=0-${trackTotalSize - 1}`
+      : undefined;
+  try {
+    const upstream = await fetch(safeUrl, {
+      headers: buildFetchHeaders(rawHeaders, boundedRange),
+      signal: controller.signal,
+    });
+    if (!upstream.ok && upstream.status !== 206) {
+      res.status(upstream.status).send('Upstream media error');
+      return;
+    }
+    const ext = track === 'audio' ? 'm4a' : 'mp4';
+    const suffix = job.page > 1 ? `_p${job.page}` : '';
+    const dlName = `${job.bvid}${suffix}_${track}.${ext}`;
+    res.setHeader('Content-Type', track === 'audio' ? 'audio/mp4' : 'video/mp4');
+    res.setHeader('Content-Disposition', buildAttachmentHeader(dlName));
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'no-store');
+    const cl = upstream.headers.get('content-length');
+    if (cl) res.setHeader('Content-Length', cl);
+    if (!upstream.body) {
+      res.end();
+      return;
+    }
+    pipeWebStreamToRes(upstream.body, res, req, controller);
+  } catch (err: any) {
+    if (!res.headersSent) {
+      if (err?.name === 'AbortError') res.end();
+      else res.status(502).send('Download proxy error');
+    }
+  }
 });
 
 app.get('/api/hls/:jobId/:file', async (req: Request, res: Response) => {

@@ -137,6 +137,8 @@ export interface HlsJobResponse {
   selectedVideo: YtDlpFormat | null;
   selectedAudio: YtDlpFormat | null;
   videoQualities: YtDlpFormat[];
+  audioQualities?: YtDlpFormat[];
+  audioOnly?: boolean;
   allFormats: YtDlpFormat[];
   ytdlpCommand: string;
   error?: string;
